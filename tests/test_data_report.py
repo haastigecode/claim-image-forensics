@@ -134,7 +134,8 @@ def _predictions(meta, path):
             score = 0.99                                              # a confident false alarm
         rows.append({**{c: "" for c in bm.PRED_COLUMNS}, "model": "probe", "benchmark": r.benchmark,
                      "file": r.file, "label": r.label, "generator": r.generator, "format": r.format,
-                     "score": score, "score_mean": score, "score_max_all": score, "error": ""})
+                     "score": score, "prediction": int(score >= 0.5), "score_mean": score, "score_max_all": score,
+                     "error": ""})
     pd.DataFrame(rows, columns=bm.PRED_COLUMNS).to_csv(path, index=False)
     return path
 
@@ -145,7 +146,7 @@ def test_report_end_to_end(confounded, no_network):
     out = root / "report"
     assert dr.main(["--root", str(root), "--out", str(out), "--predictions", str(pred), "--per-group", "6"]) == 0
     page = (out / "index.html").read_text()
-    for section in ("Findings from this data", "What the images look like", "Shortcut test", "Near-duplicates",
+    for section in ("Summary", "called AI", "At the upstream threshold 0.5", "Findings from this data", "What the images look like", "Shortcut test", "Near-duplicates",
                     "most confident mistakes", "Caveats", "Local only"):
         assert section in page
     assert "genC &lt;x&gt;" in page and "genC <x>" not in page         # names are escaped
@@ -153,6 +154,19 @@ def test_report_end_to_end(confounded, no_network):
     assert "real-001.jpg" in page                                      # the false alarm is shown
     assert (out / "metadata.csv").exists() and (out / "near_duplicates.csv").exists()
     assert not no_network
+
+
+def test_model_summary_counts_the_confusion_matrix():
+    pred = pd.DataFrame({"model": "probe", "label": [0, 0, 0, 0, 1, 1, 1],
+                         "score": [0.1, 0.2, 0.3, 0.7, 0.6, 0.8, 0.4], "error": ""})
+    pred["prediction"] = (pred["score"] >= 0.5).astype(int)
+    [s] = dr.model_summary(pred)
+    assert s["at_default"] == {"tn": 3, "fp": 1, "fn": 1, "tp": 2}
+    assert s["n_real"] == 4 and s["n_ai"] == 3
+    assert s["auc"] == pytest.approx(10 / 12)                       # 10 of 12 (real, AI) pairs ordered
+    lo, hi = s["auc_ci"]
+    assert 0 <= lo <= s["auc"] <= hi <= 1
+    assert s["at_5pct"]["fp"] == 0                                     # at most 5% of 4 reals: none flagged
 
 
 def test_report_without_labels_fails_cleanly(tmp_path, capsys):

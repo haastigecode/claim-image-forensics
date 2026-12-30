@@ -322,6 +322,42 @@ def confident_mistakes(pred: pd.DataFrame, model: str, column: str, n: int = 12)
             "recall_by_generator": recall_by_gen}
 
 
+def confusion(y: np.ndarray, pred: np.ndarray) -> dict:
+    """Counts of a binary decision: true/false positives/negatives (positive = AI)."""
+    y, pred = np.asarray(y, dtype=bool), np.asarray(pred, dtype=bool)
+    return {"tn": int((~y & ~pred).sum()), "fp": int((~y & pred).sum()),
+            "fn": int((y & ~pred).sum()), "tp": int((y & pred).sum())}
+
+
+def bootstrap_auc(y: np.ndarray, s: np.ndarray, n: int = 1000, seed: int = 0) -> tuple[float, float]:
+    """95% percentile bootstrap interval of the AUC, resampling real and AI images separately."""
+    from sklearn.metrics import roc_auc_score
+    rng = np.random.default_rng(seed)
+    real, ai = s[y == 0], s[y == 1]
+    yy = np.r_[np.zeros(len(real)), np.ones(len(ai))]
+    aucs = [roc_auc_score(yy, np.r_[rng.choice(real, len(real)), rng.choice(ai, len(ai))]) for _ in range(n)]
+    lo, hi = np.percentile(aucs, [2.5, 97.5])
+    return float(lo), float(hi)
+
+
+def model_summary(pred: pd.DataFrame, seed: int = 0) -> list[dict]:
+    """Per model, its default score: AUC with a bootstrap interval, and confusion matrices at the
+    run's own threshold (the `prediction` column, upstream 0.5) and at the descriptive 5%-FPR threshold."""
+    from sklearn.metrics import roc_auc_score
+    out = []
+    for model in sorted(pred["model"].unique()):
+        sub = pred[(pred["model"] == model) & (pred["error"] == "")].dropna(subset=["score"])
+        y, s = sub["label"].to_numpy(), sub["score"].to_numpy(dtype=float)
+        if len(np.unique(y)) < 2:
+            continue
+        cut = threshold_at_fpr(s[y == 0])
+        out.append({"model": model, "n_real": int((y == 0).sum()), "n_ai": int((y == 1).sum()),
+                    "auc": float(roc_auc_score(y, s)), "auc_ci": bootstrap_auc(y, s, seed=seed),
+                    "at_default": confusion(y, sub["prediction"].to_numpy()),
+                    "threshold_5pct": cut, "at_5pct": confusion(y, s > cut)})
+    return out
+
+
 # --- HTML -----------------------------------------------------------------------
 
 CSS = """
@@ -349,6 +385,9 @@ svg text { fill:var(--text-secondary); font-size:11px } svg .value { fill:var(--
 .legend span { display:inline-flex; align-items:center; gap:6px; margin-right:16px; color:var(--text-primary) }
 .legend i { width:12px; height:12px; border-radius:3px; display:inline-block }
 .charts { display:flex; flex-wrap:wrap; gap:32px }
+.cm { margin:0 } .cm figcaption { font-weight:600; margin-bottom:4px } .cm td { text-align:center; min-width:96px;
+  padding:8px 12px; border:2px solid var(--surface-1) } .cm td.ok { background:color-mix(in srgb, var(--cat-3) 22%,
+  var(--surface-1)) } .cm td.bad { background:color-mix(in srgb, var(--series-2) 22%, var(--surface-1)) }
 """
 
 
@@ -483,6 +522,50 @@ def share_bars_svg(meta: pd.DataFrame, column: str, title: str, max_categories: 
             f'aria-label="{esc(title)}">{"".join(parts)}</svg></figure>')
 
 
+def confusion_html(c: dict, title: str) -> str:
+    """2x2 confusion matrix: rows = truth, columns = decision; each cell shows count and share of its row."""
+    def cell(n: int, row_total: int, correct: bool) -> str:
+        cls = "ok" if correct else "bad"
+        return f'<td class="{cls}"><b>{n}</b><br><span class="muted">{fmt_pct(n / row_total) if row_total else "–"}</span></td>'
+    real, ai = c["tn"] + c["fp"], c["fn"] + c["tp"]
+    return (f'<figure class="cm"><figcaption>{title}</figcaption><table><thead><tr><th></th>'
+            f'<th>called real</th><th>called AI</th></tr></thead><tbody>'
+            f'<tr><th>real ({real})</th>{cell(c["tn"], real, True)}{cell(c["fp"], real, False)}</tr>'
+            f'<tr><th>AI ({ai})</th>{cell(c["fn"], ai, False)}{cell(c["tp"], ai, True)}</tr>'
+            f'</tbody></table></figure>')
+
+
+def summary_section(summary: list[dict], cv: dict) -> str:
+    """Top-of-report answer: AUC per model and its confusion matrices."""
+    rows = []
+    for m in summary:
+        d, f = m["at_default"], m["at_5pct"]
+        rows.append({"model": m["model"], "AUC": f"{m['auc']:.3f}",
+                     "95% interval": f"{m['auc_ci'][0]:.3f}–{m['auc_ci'][1]:.3f}",
+                     "recall at 0.5": fmt_pct(d["tp"] / max(1, d["tp"] + d["fn"])),
+                     "FPR at 0.5": fmt_pct(d["fp"] / max(1, d["fp"] + d["tn"])),
+                     "recall at 5% FPR": fmt_pct(f["tp"] / max(1, f["tp"] + f["fn"]))})
+    if cv and "auc_mean" in cv:
+        rows.append({"model": "file facts only (shortcut)", "AUC": f"{cv['auc_mean']:.3f}",
+                     "95% interval": f"± {cv['auc_sd']:.3f} (sd over folds)", "recall at 0.5": "–",
+                     "FPR at 0.5": "–", "recall at 5% FPR": fmt_pct(cv["recall_at_5pct_fpr_mean"])})
+    parts = ['<h2 id="summary">Summary</h2>',
+             '<p>AUC: how well a score ranks AI above real (1.0 = perfect, 0.5 = chance). PROBE uses its default '
+             'score (mean over tiles). <b>Recall</b> = share of AI images caught; <b>FPR</b> = share of real images '
+             'wrongly flagged. 0.5 is the upstream threshold.</p>', table(pd.DataFrame(rows))]
+    for m in summary:
+        parts.append(f'<h3>{esc(m["model"])}</h3><div class="charts">')
+        parts.append(confusion_html(m["at_default"], "At the upstream threshold 0.5"))
+        parts.append(confusion_html(m["at_5pct"], f"At 5% FPR (threshold {m['threshold_5pct']:.3f}, descriptive)"))
+        parts.append("</div>")
+    parts.append('<p class="muted">The 0.5 results are honest: that threshold was fixed in advance. The 5% FPR '
+                 'threshold is chosen and measured on these same images, so it is optimistic; the nested '
+                 'cross-validation gives the honest number. The 95% interval is a bootstrap over these images. '
+                 'If the shortcut row is as high as a model, these scores do not yet show that the model detects '
+                 'AI rather than file format or size (see Findings).</p>')
+    return "".join(parts)
+
+
 def crosstab(meta: pd.DataFrame, column: str) -> pd.DataFrame:
     tab = pd.crosstab(meta[column].replace("", "(none)"), meta["label"].map(LABEL_NAMES), normalize="columns")
     return tab.reindex(columns=["real", "AI"]).fillna(0.0).reset_index().rename(columns={column: column})
@@ -543,7 +626,7 @@ STATIC_CAVEATS = [
 
 def render(meta: pd.DataFrame, root: Path, dupes: pd.DataFrame, single: pd.DataFrame, cv_grouped: dict,
            cv_random: dict, scores: list[tuple[str, str, dict]], per_group: int, seed: int,
-           benchmarks: list[str], log=print) -> str:
+           benchmarks: list[str], log=print, summary: list[dict] | None = None) -> str:
     rng = np.random.default_rng(seed)
     ok = meta[meta["error"] == ""]
     counts = (meta.groupby(["benchmark", "label"]).size().unstack(fill_value=0)
@@ -556,10 +639,13 @@ def render(meta: pd.DataFrame, root: Path, dupes: pd.DataFrame, single: pd.DataF
              f'sample seed {seed}</p>',
              '<div class="warn"><b>Local only.</b> The benchmark licences are non-commercial (CC BY-NC / BY-NC-SA). '
              'This page embeds thumbnails of the images: do not share or publish it.</div>',
-             '<nav><a href="#findings">Findings</a><a href="#sheets">Images</a><a href="#metadata">File facts</a>'
+             '<nav>' + ('<a href="#summary">Summary</a>' if summary else "") +
+             '<a href="#findings">Findings</a><a href="#sheets">Images</a><a href="#metadata">File facts</a>'
              '<a href="#shortcut">Shortcut test</a><a href="#duplicates">Near-duplicates</a>'
              + ('<a href="#scores">Scores</a>' if scores else "") + '<a href="#caveats">Caveats</a></nav>']
 
+    if summary:
+        parts.append(summary_section(summary, cv_grouped))
     findings = summary_findings(ok, single, dupes, cv_grouped)
     parts.append('<h2 id="findings">Findings from this data</h2>')
     parts.append("<ul>" + "".join(f"<li>{f}</li>" for f in findings) + "</ul>" if findings
@@ -744,14 +830,15 @@ def main(argv: list[str] | None = None) -> int:
     single = single_feature_auc(ok)
     cv_grouped = cross_validate_shortcut(ok, seed=args.seed, grouped=True)
     cv_random = cross_validate_shortcut(ok, seed=args.seed, grouped=False)
-    scores = []
+    scores, summary = [], None
     if pred is not None:
+        summary = model_summary(pred, seed=args.seed)
         for model, column in score_columns(pred):
             s = confident_mistakes(pred, model, column)
             if s:
                 scores.append((model, column, s))
     page = render(meta, args.root, dupes, single, cv_grouped, cv_random, scores, args.per_group, args.seed,
-                  benchmarks)
+                  benchmarks, summary=summary)
     (out / "index.html").write_text(page, encoding="utf-8")
     dupes.to_csv(out / "near_duplicates.csv", index=False)
     print(f"written: {out / 'index.html'} ({len(page) / 1e6:.1f} MB)")
