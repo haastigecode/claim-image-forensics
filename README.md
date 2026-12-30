@@ -350,6 +350,41 @@ After `scripts/download_datasets.py` has run, evaluate the detectors on the benc
 - **Decoding:** images are decoded to RGB pixels; metadata (such as C2PA manifests) is never used. TIFF, WebP and GIF (first frame) are decoded for the benchmark only; the app still accepts JPEG and PNG. Images that fail are recorded with their error and excluded from the metrics.
 - The benchmark licences are non-commercial: results are for internal research and evaluation only.
 
+## Validating the models
+
+Three steps on top of a benchmark run. They read the stored scores, so only the scoring run needs the GPU.
+
+```bash
+# 1. score a sample (long: about 30 s per image on a GTX 1050 for both models); resumes and retries on a crash
+scripts/run_benchmark_retry.sh results/benchmark-core-200 --core --limit 200 --seed 0 --device cuda
+
+# 2. look at the data, and with --predictions the scores and mistakes
+.venv/bin/python -m evaluation.data_report --core --limit 200 --seed 0 \
+    --predictions results/benchmark-core-200/predictions.csv --out results/data-report-core-200
+
+# 3. nested cross-validation: the honest estimate at 5% false positive rate
+.venv/bin/python -m evaluation.nested_cv results/benchmark-core-200/predictions.csv
+```
+
+- **Retry wrapper** (`scripts/run_benchmark_retry.sh OUT_DIR [benchmark args]`): runs `evaluation.benchmark` with `--out`, and after a crash or out-of-memory kill restarts it with `--resume`, after `RETRY_WAIT` seconds (default 60), up to `MAX_TRIES` times (default 10). It stops on a configuration error and when it is stopped itself (exit 143). Logs go to `OUT_DIR/retry.log` and `OUT_DIR/attempt-N.log`. To survive a closed terminal or a reloaded VS Code window, start it detached: `setsid nohup scripts/run_benchmark_retry.sh ... > /dev/null 2>&1 &`. Windows sleep pauses WSL and the run with it; a WSL shutdown stops it (run the wrapper again: it resumes).
+- **Data report** (`evaluation.data_report`): one local HTML page, `index.html`, with:
+  - with `--predictions`, a summary at the top: AUC per model with a bootstrap 95% interval, recall and FPR at the upstream 0.5 and at a descriptive 5% FPR, and a confusion matrix per model at both thresholds;
+  - findings computed from the data, and contact sheets of real and AI images per benchmark and generator;
+  - file facts per label: format, colour mode, resolution, compression, estimated JPEG quality, aspect ratio, EXIF, ICC, sides a multiple of 8 or 64;
+  - a **shortcut test**: a classifier that sees only those file facts, cross-validated by generator. If it scores as well as a model, the benchmark rewards things other than detecting AI;
+  - near-duplicates (difference hash), and per score the real images with the highest and the AI images with the lowest scores, with recall per generator.
+
+  `--limit` and `--seed` select the same sample as `evaluation.benchmark`. File facts are cached in `metadata.csv` (saved every 500 images, so an interrupted run resumes; `--refresh` measures again). The 5% FPR numbers in the report are chosen and measured on the same images: descriptive, not an estimate.
+- **Nested cross-validation** (`evaluation.nested_cv PREDICTIONS [--outer 5] [--inner 4] [--repeats 5] [--seed 0] [--out DIR]`):
+  - the **inner loop** chooses, on the training part only, among PROBE's five scores, DinoLizer, and two fusions (logistic regression on the logits of PROBE mean + DinoLizer, and of all scores), by recall at 5% FPR;
+  - the **outer loop** refits the choice, sets the threshold at 5% FPR on the training reals and measures AUC, recall and the actual FPR once on the unseen test part;
+  - folds are stratified by label and **grouped by generator**, so every test fold has AI generators the selection never saw; random stratified folds run as a comparison. The outer CV is repeated with new seeds;
+  - the upstream threshold 0.5 needs no fitting and is reported on all images as the baseline.
+
+  A monotone calibration does not change which images pass a 5% FPR threshold, so calibration is not a separate choice. Output in `<predictions folder>/nested-cv/`: `index.html` (answer, confusion matrices, what the inner loop chose, every candidate fixed), `folds.csv`, `oof.csv` (out-of-fold decisions) and `summary.json`. It takes seconds on the CPU.
+- **First result** (OpenFake Core, 200 images: 101 real, 99 AI from 21 generators; GTX 1050, 2026-12-30): with generator-grouped folds the nested estimate is AUC 0.965, recall 82% (95% interval 75–90%) at an actual FPR of 6% (2–11%). The inner loop nearly always picks PROBE `weighted` or `avg_prob_weighted`; DinoLizer alone reaches 52% recall and adding it to PROBE does not help. At the upstream 0.5, PROBE has 70% recall at 3% FPR. **Caveat:** on this benchmark the file facts alone (format, size) separate real from AI with AUC 0.99, because the real images are small JPEGs and many AI images are large PNGs. These numbers do not yet show that the model detects AI rather than format or size.
+- **Local only:** the data report embeds thumbnails and both pages show file names from non-commercial benchmarks. Keep `results/` on this machine; do not share or publish the pages.
+
 ## Tests
 
 ```bash
@@ -378,9 +413,9 @@ app.py                     Streamlit entry point
 install.sh / run.sh        one-time install / offline start
 requirements*.txt          pinned packages: macOS and CPU; Linux / WSL with CUDA 12.6
 forensics/                 adapters, gates, runtime, batch, overlay, UI, smoke benchmark
-evaluation/                dataset scan, metrics, CLI
+evaluation/                dataset scan, metrics, CLI; benchmark, data report, nested CV
 scripts/                   setup_models.py, fetch_validation_images.py, record_*_baseline.py,
-                           measure_probe_tiles.py
+                           measure_probe_tiles.py, download_datasets.py, run_benchmark_retry.sh
 tests/                     unit tests and weight-gated parity tests
 docs/upstream-changes.md   deviations, compatibility notes, licensing status
 ```
